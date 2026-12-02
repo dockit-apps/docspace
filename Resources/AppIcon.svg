@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 576" width="576" height="576">
+  <title>DocSpace</title>
+  <rect width="576" height="576" rx="128" fill="#2B2B2B"/>
+  <g fill="#E4E5D8" transform="translate(64 64)">
+    <!-- Neighbouring desktops -->
+    <rect x="0" y="120" width="48" height="160"/>
+    <rect x="400" y="120" width="48" height="160"/>
+    <!-- Active desktop, with a menu bar cut out -->
+    <path fill-rule="evenodd" d="M80 80H368V320H80ZM104 104V124H344V104Z"/>
+    <rect x="0" y="384" width="448" height="64"/>
+  </g>
+</svg>
