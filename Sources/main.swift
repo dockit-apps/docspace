@@ -14,6 +14,9 @@ import ServiceManagement
 typealias CGSConnectionID = Int32
 @_silgen_name("CGSMainConnectionID") func CGSMainConnectionID() -> CGSConnectionID
 @_silgen_name("CGSCopyManagedDisplaySpaces") func CGSCopyManagedDisplaySpaces(_ cid: CGSConnectionID) -> Unmanaged<CFArray>?
+@_silgen_name("CGSGetSymbolicHotKeyValue") func CGSGetSymbolicHotKeyValue(_ hk: UInt32, _ char: UnsafeMutablePointer<UInt16>?, _ key: UnsafeMutablePointer<UInt16>?, _ mods: UnsafeMutablePointer<UInt32>?) -> Int32
+@_silgen_name("CGSIsSymbolicHotKeyEnabled") func CGSIsSymbolicHotKeyEnabled(_ hk: UInt32) -> Bool
+@_silgen_name("CGSSetSymbolicHotKeyEnabled") func CGSSetSymbolicHotKeyEnabled(_ hk: UInt32, _ enabled: Bool) -> Int32
 @_silgen_name("CGSCopyActiveMenuBarDisplayIdentifier") func CGSCopyActiveMenuBarDisplayIdentifier(_ cid: CGSConnectionID) -> Unmanaged<CFString>?
 
 // MARK: - Space info
@@ -207,6 +210,7 @@ final class Switcher {
 /// reach this tap (not keys, mouse or scrolling). Vertical swipes pass through.
 final class SwipeInterceptor {
     private var tap: CFMachPort?
+    var isActive: Bool { tap != nil }
     private var tracking = false, fired = false
     var onSwipe: (Bool) -> Void = { _ in } // true = next desktop
 
@@ -339,7 +343,10 @@ enum Prefs {
         id == prevID ? "Previous Desktop" : id == nextID ? "Next Desktop" : "Desktop \(id)"
     }
     static func defaultShortcut(_ id: UInt32) -> Shortcut? {
-        (1...10).contains(id) ? Shortcut(key: digitKeys[Int(id) - 1], mods: controlKey) : nil
+        if (1...10).contains(id) { return Shortcut(key: digitKeys[Int(id) - 1], mods: controlKey) }
+        if id == prevID { return Shortcut(key: kVK_LeftArrow, mods: controlKey) }
+        if id == nextID { return Shortcut(key: kVK_RightArrow, mods: controlKey) }
+        return nil
     }
     static func shortcut(_ id: UInt32) -> Shortcut? {
         if let a = UserDefaults.standard.array(forKey: "sc.\(id)") as? [Int] {
@@ -360,10 +367,44 @@ enum Prefs {
     }
     static func resetAll() { actions.forEach { UserDefaults.standard.removeObject(forKey: "sc.\($0)") } }
 
-    /// Whether macOS's own "Switch to Desktop N" shortcuts are on (they'd win over ours).
-    static var systemDesktopShortcutsOn: Bool {
-        guard let d = UserDefaults(suiteName: "com.apple.symbolichotkeys")?.dictionary(forKey: "AppleSymbolicHotKeys") else { return false }
-        return (118...133).contains { ((d["\($0)"] as? [String: Any])?["enabled"] as? Bool) == true }
+}
+
+// MARK: - macOS's own desktop shortcuts
+
+/// macOS's "Move left/right a space" (79, 81) and "Switch to Desktop N" (118…133)
+/// shortcuts win over ours and animate. Logi Options+ and similar tools also trigger
+/// desktop switches by sending those keys. While DocSpace runs, any of them that
+/// uses the same keys as one of our shortcuts is switched off (in memory only, the
+/// saved system setting is untouched) so the key reaches us. Restored on quit.
+enum SystemShortcuts {
+    static let ids: [UInt32] = [79, 81] + Array(118...133)
+    private static var disabledByUs: Set<UInt32> = []
+
+    private static func shortcut(_ id: UInt32) -> Shortcut? {
+        var ch: UInt16 = 0, key: UInt16 = 0, flags: UInt32 = 0
+        guard CGSGetSymbolicHotKeyValue(id, &ch, &key, &flags) == 0, key != 0xFFFF else { return nil }
+        var m = 0
+        if flags & 0x40000 != 0 { m |= controlKey }
+        if flags & 0x80000 != 0 { m |= optionKey }
+        if flags & 0x20000 != 0 { m |= shiftKey }
+        if flags & 0x100000 != 0 { m |= cmdKey }
+        return Shortcut(key: Int(key), mods: m)
+    }
+
+    static func sync(with ours: [Shortcut]) {
+        for id in ids {
+            let clash = shortcut(id).map(ours.contains) ?? false
+            if clash && CGSIsSymbolicHotKeyEnabled(id) {
+                _ = CGSSetSymbolicHotKeyEnabled(id, false); disabledByUs.insert(id)
+            } else if !clash && disabledByUs.contains(id) {
+                _ = CGSSetSymbolicHotKeyEnabled(id, true); disabledByUs.remove(id)
+            }
+        }
+    }
+
+    static func restore() {
+        disabledByUs.forEach { _ = CGSSetSymbolicHotKeyEnabled($0, true) }
+        disabledByUs.removeAll()
     }
 }
 
@@ -386,6 +427,7 @@ final class HotKeys {
 
     func registerFromPrefs() {
         unregisterAll()
+        SystemShortcuts.sync(with: Prefs.actions.compactMap(Prefs.shortcut))
         for id in Prefs.actions {
             guard let s = Prefs.shortcut(id) else { continue }
             var ref: EventHotKeyRef?
@@ -415,7 +457,13 @@ final class ShortcutButton: NSButton {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func refresh() { title = Prefs.shortcut(actionID)?.display ?? "Click to record" }
+    weak var clearButton: NSButton?
+
+    func refresh() {
+        let s = Prefs.shortcut(actionID)
+        title = s?.display ?? "Click to record"
+        clearButton?.isHidden = s == nil
+    }
 
     @objc private func toggle() { monitor == nil ? start() : stop() }
 
@@ -492,13 +540,6 @@ final class SettingsController: NSWindowController, NSWindowDelegate {
         let bottom = NSStackView(views: [login, NSView(), reset])
 
         var views: [NSView] = [grid, hint]
-        if Prefs.systemDesktopShortcutsOn {
-            let warn = NSTextField(wrappingLabelWithString:
-                "⚠︎ macOS's own “Switch to Desktop” shortcuts are enabled and will override (and animate) ⌃1… Turn them off under Keyboard Shortcuts → Mission Control.")
-            warn.textColor = .systemOrange; warn.font = .systemFont(ofSize: 11)
-            let open = NSButton(title: "Open Keyboard Shortcuts…", target: self, action: #selector(openSystemShortcuts))
-            views += [warn, open]
-        }
         views += [swipeRow, bottom]
         let stack = NSStackView(views: views)
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
@@ -511,15 +552,35 @@ final class SettingsController: NSWindowController, NSWindowDelegate {
 
     private func label(_ s: String) -> NSTextField { NSTextField(labelWithString: s) }
 
-    private func button(_ id: UInt32) -> ShortcutButton {
+    /// Shortcut recorder plus a ✕ button that empties it.
+    private func button(_ id: UInt32) -> NSView {
         let b = ShortcutButton(id)
         b.onChange = { [weak self] started in
             guard let self else { return }
             self.onRecording(started)
             if !started { self.buttons.forEach { $0.refresh() }; self.onShortcutsChanged() }
         }
+        let clear = NSButton(image: NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Remove shortcut")!,
+                             target: self, action: #selector(clearShortcut(_:)))
+        clear.isBordered = false
+        clear.contentTintColor = .tertiaryLabelColor
+        clear.toolTip = "Remove shortcut"
+        clear.tag = Int(id)
+        b.clearButton = clear
+        b.refresh()
         buttons.append(b)
-        return b
+        let row = NSStackView(views: [b, clear])
+        row.spacing = 4
+        row.detachesHiddenViews = false // keep columns aligned when ✕ is hidden
+        return row
+    }
+
+    @objc private func clearShortcut(_ sender: NSButton) {
+        let id = UInt32(sender.tag)
+        if ShortcutButton.recording?.actionID == id { ShortcutButton.recording?.stop() }
+        Prefs.set(id, nil)
+        buttons.forEach { $0.refresh() }
+        onShortcutsChanged()
     }
 
     @objc private func resetDefaults() {
@@ -558,6 +619,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let switcher = Switcher()
     private let swipes = SwipeInterceptor()
     private var settings: SettingsController?
+    private var signalSources: [DispatchSourceSignal] = []
+    private var clickMonitor: Any?
+    private var axTimer: Timer?
+
+    func applicationWillTerminate(_ n: Notification) { SystemShortcuts.restore() }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item.button?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
@@ -566,17 +632,57 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
 
         hotKeys.handler = { [weak self] id in self?.perform(id) }
+        // Give macOS its desktop shortcuts back even when killed (pkill / logout).
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler { NSApp.terminate(nil) }
+            src.resume()
+            signalSources.append(src)
+        }
         hotKeys.registerFromPrefs()
         updateTitle()
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(updateTitle), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        // With several monitors the number follows the one you're working on: refresh when
+        // focus moves (app switch, or a click on another monitor). Only clicks wake us, not mouse moves.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(updateTitle), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(updateTitle), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard NSScreen.screens.count > 1 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.updateTitle() }
+        }
 
         swipes.onSwipe = { [weak self] next in
             self?.switcher.step(next != Prefs.reverseSwipe ? 1 : -1)
         }
         swipes.setEnabled(Prefs.instantSwipe)
 
-        if !AXIsProcessTrusted() { promptAccessibility() }
+        if !AXIsProcessTrusted() {
+            promptAccessibility()
+            waitForAccessibility()
+        }
+    }
+
+    /// Swipe catching can only start once Accessibility is granted. Watch for the grant
+    /// (system notification, plus a slow check that stops as soon as it's granted).
+    private func waitForAccessibility() {
+        DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.accessibility.api"), object: nil, queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.accessibilityMaybeGranted() }
+        }
+        axTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            self?.accessibilityMaybeGranted()
+        }
+    }
+
+    private func accessibilityMaybeGranted() {
+        guard AXIsProcessTrusted() else { return }
+        axTimer?.invalidate(); axTimer = nil
+        if Prefs.instantSwipe && !swipes.isActive { swipes.setEnabled(true) }
     }
 
     func setInstantSwipe(_ on: Bool) {
@@ -586,6 +692,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func perform(_ id: UInt32) {
         guard AXIsProcessTrusted() else { promptAccessibility(); return }
+        accessibilityMaybeGranted()
         switch id {
         case Prefs.prevID: switcher.step(-1)
         case Prefs.nextID: switcher.step(1)
