@@ -70,6 +70,22 @@ enum Spaces {
         }.joined(separator: spacing)
     }
 
+    /// "1 2 3" for desktops (◻︎ for full-screen apps): current bright, the rest dimmed.
+    static func numbers(_ d: DisplaySpaces, current: Int? = nil, font: NSFont,
+                        dim: NSColor = .tertiaryLabelColor) -> NSMutableAttributedString {
+        let cur = current ?? d.current
+        let out = NSMutableAttributedString()
+        var desk = 0
+        for i in d.all.indices {
+            let isDesk = d.desktops.contains(i)
+            if isDesk { desk += 1 }
+            if i > 0 { out.append(NSAttributedString(string: " ", attributes: [.font: font])) }
+            out.append(NSAttributedString(string: isDesk ? "\(desk)" : "◻︎",
+                attributes: [.font: font, .foregroundColor: i == cur ? NSColor.labelColor : dim]))
+        }
+        return out
+    }
+
     /// The display the swipe will act on: the one under the cursor.
     static func target() -> DisplaySpaces? {
         let ds = displays()
@@ -352,7 +368,15 @@ final class Indicator {
         panel = p
         if let n = d.desktops.firstIndex(of: target) { title.stringValue = "Desktop \(n + 1)" }
         else { title.stringValue = "Full Screen" }
-        dots.stringValue = Spaces.dots(d, current: target, spacing: " ")
+        if Prefs.menuBarStyle == 1 {
+            let n = Spaces.numbers(d, current: target, font: .monospacedDigitSystemFont(ofSize: 15, weight: .semibold))
+            let para = NSMutableParagraphStyle(); para.alignment = .center
+            n.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: n.length))
+            dots.attributedStringValue = n
+        } else {
+            dots.attributedStringValue = NSAttributedString(string: "")
+            dots.stringValue = Spaces.dots(d, current: target, spacing: " ")
+        }
 
         let size = p.contentView!.fittingSize
         let screen = Spaces.screen(for: d) ?? NSScreen.main ?? NSScreen.screens[0]
@@ -449,10 +473,14 @@ enum Prefs {
         get { UserDefaults.standard.object(forKey: "showIndicator") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "showIndicator") }
     }
-    /// Menu bar shows dots for every monitor (true) or the current desktop's number.
-    static var menuBarDots: Bool {
-        get { UserDefaults.standard.object(forKey: "menuBarDots") as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: "menuBarDots") }
+    /// Menu bar style: 0 = dots for every monitor, 1 = numbers for every monitor,
+    /// 2 = current desktop's number only.
+    static var menuBarStyle: Int {
+        get {
+            if let v = UserDefaults.standard.object(forKey: "menuBarStyle") as? Int { return v }
+            return (UserDefaults.standard.object(forKey: "menuBarDots") as? Bool ?? true) ? 0 : 2
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "menuBarStyle") }
     }
     static var reverseSwipe: Bool {
         get { UserDefaults.standard.bool(forKey: "reverseSwipe") }
@@ -634,8 +662,8 @@ final class SettingsController: NSWindowController, NSWindowDelegate {
         osd.state = Prefs.showIndicator ? .on : .off
         let barLabel = NSTextField(labelWithString: "Menu bar shows:")
         let bar = NSPopUpButton(frame: .zero, pullsDown: false)
-        bar.addItems(withTitles: ["Dots for every monitor", "Current desktop number"])
-        bar.selectItem(at: Prefs.menuBarDots ? 0 : 1)
+        bar.addItems(withTitles: ["Dots for every monitor", "Numbers for every monitor", "Current desktop number"])
+        bar.selectItem(at: Prefs.menuBarStyle)
         bar.target = self; bar.action = #selector(changeMenuBar(_:))
         let lookRow = NSStackView(views: [osd, NSView(), barLabel, bar])
         let bottom = NSStackView(views: [login, NSView(), reset])
@@ -705,7 +733,7 @@ final class SettingsController: NSWindowController, NSWindowDelegate {
     @objc private func toggleIndicator(_ sender: NSButton) { Prefs.showIndicator = sender.state == .on }
 
     @objc private func changeMenuBar(_ sender: NSPopUpButton) {
-        Prefs.menuBarDots = sender.indexOfSelectedItem == 0
+        Prefs.menuBarStyle = sender.indexOfSelectedItem
         (NSApp.delegate as? App)?.updateTitle()
     }
 
@@ -763,7 +791,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(updateTitle), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            guard NSScreen.screens.count > 1, !Prefs.menuBarDots else { return }
+            guard NSScreen.screens.count > 1, Prefs.menuBarStyle == 2 else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.updateTitle() }
         }
 
@@ -813,7 +841,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func updateTitle() {
-        if Prefs.menuBarDots {
+        if Prefs.menuBarStyle == 1 {
+            // One group of numbers per monitor; the current desktop bright, the rest dimmed.
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+            let out = NSMutableAttributedString()
+            for (n, d) in Spaces.displaysLeftToRight().enumerated() {
+                if n > 0 { out.append(NSAttributedString(string: "   ", attributes: [.font: font])) }
+                out.append(Spaces.numbers(d, font: font))
+            }
+            item.button?.attributedTitle = out.length == 0 ? NSAttributedString(string: "–") : out
+            return
+        }
+        if Prefs.menuBarStyle == 0 {
             // One group of dots per monitor, left to right, e.g. "●○○  ○●"
             let groups = Spaces.displaysLeftToRight().map { Spaces.dots($0) }
             item.button?.attributedTitle = NSAttributedString(
