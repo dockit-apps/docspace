@@ -45,15 +45,38 @@ enum Spaces {
         }
     }
 
+    static func uuid(of screen: NSScreen) -> String? {
+        guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+              let uuid = CGDisplayCreateUUIDFromDisplayID(num.uint32Value)?.takeRetainedValue() else { return nil }
+        return CFUUIDCreateString(nil, uuid) as String?
+    }
+
+    /// The monitor a space list belongs to (nil when "Displays have separate Spaces" is off).
+    static func screen(for d: DisplaySpaces) -> NSScreen? {
+        NSScreen.screens.first { uuid(of: $0)?.caseInsensitiveCompare(d.id) == .orderedSame }
+    }
+
+    /// Every monitor's spaces, ordered left to right like the monitors themselves.
+    static func displaysLeftToRight() -> [DisplaySpaces] {
+        displays().sorted { (screen(for: $0)?.frame.minX ?? .infinity) < (screen(for: $1)?.frame.minX ?? .infinity) }
+    }
+
+    /// ● current desktop, ○ other desktops, ■ / □ full-screen apps.
+    static func dots(_ d: DisplaySpaces, current: Int? = nil, spacing: String = "") -> String {
+        let cur = current ?? d.current
+        let desks = Set(d.desktops)
+        return d.all.indices.map { i in
+            desks.contains(i) ? (i == cur ? "●" : "○") : (i == cur ? "■" : "□")
+        }.joined(separator: spacing)
+    }
+
     /// The display the swipe will act on: the one under the cursor.
     static func target() -> DisplaySpaces? {
         let ds = displays()
         if ds.count <= 1 { return ds.first }
         let mouse = NSEvent.mouseLocation
         if let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }),
-           let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
-           let uuid = CGDisplayCreateUUIDFromDisplayID(num.uint32Value)?.takeRetainedValue(),
-           let str = CFUUIDCreateString(nil, uuid) as String?,
+           let str = uuid(of: screen),
            let d = ds.first(where: { $0.id.caseInsensitiveCompare(str) == .orderedSame }) { return d }
         if let mb = CGSCopyActiveMenuBarDisplayIdentifier(CGSMainConnectionID())?.takeRetainedValue() as String?,
            let d = ds.first(where: { $0.id == mb }) { return d }
@@ -176,6 +199,7 @@ final class Switcher {
     // CGS reports intermediate spaces while a burst of gestures settles; trust our
     // own prediction for a moment so rapid presses don't overshoot.
     private var predicted: (display: String, index: Int, time: CFAbsoluteTime)?
+    var onMove: (DisplaySpaces, Int) -> Void = { _, _ in } // display, target index
 
     private func current(_ d: DisplaySpaces) -> Int {
         if let p = predicted, p.display == d.id, CFAbsoluteTimeGetCurrent() - p.time < 1 { return p.index }
@@ -200,6 +224,7 @@ final class Switcher {
         let steps = abs(target - cur)
         for _ in 0..<steps { Gesture.swipe(right: target > cur, steps: steps) }
         predicted = (d.id, target, CFAbsoluteTimeGetCurrent())
+        onMove(d, target)
     }
 }
 
@@ -288,6 +313,65 @@ final class SwipeInterceptor {
     }
 }
 
+// MARK: - On-screen indicator
+
+/// A small HUD in the middle of the monitor you switched on, fading out after a moment.
+/// Created once on first use, then reused; it never takes focus or clicks.
+final class Indicator {
+    private var panel: NSPanel?
+    private let title = NSTextField(labelWithString: "")
+    private let dots = NSTextField(labelWithString: "")
+    private var hideWork: DispatchWorkItem?
+
+    private func makePanel() -> NSPanel {
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 200, height: 110),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true
+        p.level = .statusBar; p.ignoresMouseEvents = true
+        p.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        let bg = NSVisualEffectView()
+        bg.material = .hudWindow; bg.state = .active; bg.blendingMode = .behindWindow
+        bg.wantsLayer = true; bg.layer?.cornerRadius = 18; bg.layer?.masksToBounds = true
+        title.font = .systemFont(ofSize: 26, weight: .semibold); title.alignment = .center
+        dots.font = .systemFont(ofSize: 15); dots.textColor = .secondaryLabelColor; dots.alignment = .center
+        let stack = NSStackView(views: [title, dots])
+        stack.orientation = .vertical; stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 28, bottom: 20, right: 28)
+        bg.addSubview(stack)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: bg.leadingAnchor), stack.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: bg.topAnchor), stack.bottomAnchor.constraint(equalTo: bg.bottomAnchor),
+        ])
+        p.contentView = bg
+        return p
+    }
+
+    func show(_ d: DisplaySpaces, target: Int) {
+        let p = panel ?? makePanel()
+        panel = p
+        if let n = d.desktops.firstIndex(of: target) { title.stringValue = "Desktop \(n + 1)" }
+        else { title.stringValue = "Full Screen" }
+        dots.stringValue = Spaces.dots(d, current: target, spacing: " ")
+
+        let size = p.contentView!.fittingSize
+        let screen = Spaces.screen(for: d) ?? NSScreen.main ?? NSScreen.screens[0]
+        let f = screen.frame
+        p.setFrame(NSRect(x: f.midX - max(size.width, 180) / 2, y: f.midY - size.height / 2,
+                          width: max(size.width, 180), height: size.height), display: true)
+        p.alphaValue = 1
+        p.orderFrontRegardless()
+
+        hideWork?.cancel()
+        let work = DispatchWorkItem { [weak p] in
+            NSAnimationContext.runAnimationGroup({ $0.duration = 0.15; p?.animator().alphaValue = 0 },
+                                                 completionHandler: { if p?.alphaValue == 0 { p?.orderOut(nil) } })
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+}
+
 // MARK: - Shortcuts
 
 struct Shortcut: Equatable {
@@ -360,6 +444,15 @@ enum Prefs {
     static var instantSwipe: Bool {
         get { UserDefaults.standard.object(forKey: "instantSwipe") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "instantSwipe") }
+    }
+    static var showIndicator: Bool {
+        get { UserDefaults.standard.object(forKey: "showIndicator") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "showIndicator") }
+    }
+    /// Menu bar shows dots for every monitor (true) or the current desktop's number.
+    static var menuBarDots: Bool {
+        get { UserDefaults.standard.object(forKey: "menuBarDots") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "menuBarDots") }
     }
     static var reverseSwipe: Bool {
         get { UserDefaults.standard.bool(forKey: "reverseSwipe") }
@@ -537,14 +630,22 @@ final class SettingsController: NSWindowController, NSWindowDelegate {
         reverse.state = Prefs.reverseSwipe ? .on : .off
         let swipeRow = NSStackView(views: [swipe, reverse])
         swipeRow.spacing = 16
+        let osd = NSButton(checkboxWithTitle: "Show indicator when switching", target: self, action: #selector(toggleIndicator(_:)))
+        osd.state = Prefs.showIndicator ? .on : .off
+        let barLabel = NSTextField(labelWithString: "Menu bar shows:")
+        let bar = NSPopUpButton(frame: .zero, pullsDown: false)
+        bar.addItems(withTitles: ["Dots for every monitor", "Current desktop number"])
+        bar.selectItem(at: Prefs.menuBarDots ? 0 : 1)
+        bar.target = self; bar.action = #selector(changeMenuBar(_:))
+        let lookRow = NSStackView(views: [osd, NSView(), barLabel, bar])
         let bottom = NSStackView(views: [login, NSView(), reset])
 
         var views: [NSView] = [grid, hint]
-        views += [swipeRow, bottom]
+        views += [swipeRow, lookRow, bottom]
         let stack = NSStackView(views: views)
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
         stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
-        [hint, bottom].forEach { $0.widthAnchor.constraint(equalTo: grid.widthAnchor).isActive = true }
+        [hint, bottom, lookRow].forEach { $0.widthAnchor.constraint(equalTo: grid.widthAnchor).isActive = true }
         for v in views where v is NSTextField { v.widthAnchor.constraint(equalTo: grid.widthAnchor).isActive = true }
         w.contentView = stack
         w.center()
@@ -601,6 +702,13 @@ final class SettingsController: NSWindowController, NSWindowDelegate {
 
     @objc private func toggleReverse(_ sender: NSButton) { Prefs.reverseSwipe = sender.state == .on }
 
+    @objc private func toggleIndicator(_ sender: NSButton) { Prefs.showIndicator = sender.state == .on }
+
+    @objc private func changeMenuBar(_ sender: NSPopUpButton) {
+        Prefs.menuBarDots = sender.indexOfSelectedItem == 0
+        (NSApp.delegate as? App)?.updateTitle()
+    }
+
     @objc private func openSystemShortcuts() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension")!)
     }
@@ -618,6 +726,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let hotKeys = HotKeys()
     private let switcher = Switcher()
     private let swipes = SwipeInterceptor()
+    private let indicator = Indicator()
     private var settings: SettingsController?
     private var signalSources: [DispatchSourceSignal] = []
     private var clickMonitor: Any?
@@ -641,6 +750,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             signalSources.append(src)
         }
         hotKeys.registerFromPrefs()
+        switcher.onMove = { [weak self] d, target in
+            if Prefs.showIndicator { self?.indicator.show(d, target: target) }
+        }
         updateTitle()
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(updateTitle), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
@@ -651,7 +763,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(updateTitle), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            guard NSScreen.screens.count > 1 else { return }
+            guard NSScreen.screens.count > 1, !Prefs.menuBarDots else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.updateTitle() }
         }
 
@@ -700,7 +812,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func updateTitle() {
+    @objc func updateTitle() {
+        if Prefs.menuBarDots {
+            // One group of dots per monitor, left to right, e.g. "●○○  ○●"
+            let groups = Spaces.displaysLeftToRight().map { Spaces.dots($0) }
+            item.button?.attributedTitle = NSAttributedString(
+                string: groups.isEmpty ? "–" : groups.joined(separator: "   "),
+                attributes: [.font: NSFont.systemFont(ofSize: 11), .kern: 1.5, .baselineOffset: 0.5])
+            return
+        }
+        item.button?.attributedTitle = NSAttributedString(string: "")
         guard let d = Spaces.target() else { item.button?.title = "–"; return }
         if let i = d.desktops.firstIndex(of: d.current) { item.button?.title = "\(i + 1)" }
         else { item.button?.title = "◻︎" } // fullscreen app
@@ -737,7 +858,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rev.target = self
         rev.state = Prefs.reverseSwipe ? .on : .off
         rev.isEnabled = Prefs.instantSwipe
-        rev.indentationLevel = 1
         menu.addItem(rev)
         let login = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
         login.target = self
