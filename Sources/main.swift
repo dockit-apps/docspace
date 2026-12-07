@@ -338,6 +338,7 @@ final class Indicator {
     private let title = NSTextField(labelWithString: "")
     private let dots = NSTextField(labelWithString: "")
     private var hideWork: DispatchWorkItem?
+    private var shownAt = Date.distantPast
 
     private func makePanel() -> NSPanel {
         let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 200, height: 110),
@@ -347,7 +348,17 @@ final class Indicator {
         p.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         let bg = NSVisualEffectView()
         bg.material = .hudWindow; bg.state = .active; bg.blendingMode = .behindWindow
-        bg.wantsLayer = true; bg.layer?.cornerRadius = 18; bg.layer?.masksToBounds = true
+        // Round the material itself with a mask image (not a layer corner radius), so the
+        // window's shape and shadow follow the rounded corners with no square edge around it.
+        let r: CGFloat = 18
+        let mask = NSImage(size: NSSize(width: r * 2 + 1, height: r * 2 + 1), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r).fill()
+            return true
+        }
+        mask.capInsets = NSEdgeInsets(top: r, left: r, bottom: r, right: r)
+        mask.resizingMode = .stretch
+        bg.maskImage = mask
         title.font = .systemFont(ofSize: 26, weight: .semibold); title.alignment = .center
         dots.font = .systemFont(ofSize: 15); dots.textColor = .secondaryLabelColor; dots.alignment = .center
         let stack = NSStackView(views: [title, dots])
@@ -385,7 +396,23 @@ final class Indicator {
                           width: max(size.width, 180), height: size.height), display: true)
         p.alphaValue = 1
         p.orderFrontRegardless()
+        p.invalidateShadow()
 
+        shownAt = Date()
+        scheduleHide()
+    }
+
+    /// When the switch lands on a desktop with no windows, macOS can drop our panel during
+    /// the space change. Bring it back once the change is done and give it its full time.
+    func spaceChanged() {
+        guard let p = panel, Date().timeIntervalSince(shownAt) < 1 else { return }
+        p.alphaValue = 1
+        p.orderFrontRegardless()
+        scheduleHide()
+    }
+
+    private func scheduleHide() {
+        guard let p = panel else { return }
         hideWork?.cancel()
         let work = DispatchWorkItem { [weak p] in
             NSAnimationContext.runAnimationGroup({ $0.duration = 0.15; p?.animator().alphaValue = 0 },
@@ -784,6 +811,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateTitle()
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(updateTitle), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(spaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         // With several monitors the number follows the one you're working on: refresh when
         // focus moves (app switch, or a click on another monitor). Only clicks wake us, not mouse moves.
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -839,6 +868,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default: switcher.goTo(desktop: Int(id))
         }
     }
+
+    @objc private func spaceChanged() { indicator.spaceChanged() }
 
     @objc func updateTitle() {
         if Prefs.menuBarStyle == 1 {
