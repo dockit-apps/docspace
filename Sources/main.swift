@@ -689,7 +689,7 @@ final class SettingsController: NSWindowController, NSWindowDelegate {
         osd.state = Prefs.showIndicator ? .on : .off
         let barLabel = NSTextField(labelWithString: "Menu bar shows:")
         let bar = NSPopUpButton(frame: .zero, pullsDown: false)
-        bar.addItems(withTitles: ["Dots for every monitor", "Numbers for every monitor", "Current desktop number"])
+        bar.addItems(withTitles: ["Dots for every monitor", "Desktop numbers", "Current desktop number"])
         bar.selectItem(at: Prefs.menuBarStyle)
         bar.target = self; bar.action = #selector(changeMenuBar(_:))
         let lookRow = NSStackView(views: [osd, NSView(), barLabel, bar])
@@ -820,7 +820,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(updateTitle), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            guard NSScreen.screens.count > 1, Prefs.menuBarStyle == 2 else { return }
+            guard NSScreen.screens.count > 1, Prefs.menuBarStyle != 0 else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.updateTitle() }
         }
 
@@ -869,17 +869,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func spaceChanged() { indicator.spaceChanged() }
+    @objc private func spaceChanged() {
+        indicator.spaceChanged()
+        // Leaving a full-screen app: macOS removes its space only after the switch back
+        // finishes, so the first refresh can still show it. Check again once it's gone.
+        for delay in [0.6, 1.5] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.updateTitle() }
+        }
+    }
 
     @objc func updateTitle() {
         if Prefs.menuBarStyle == 1 {
-            // One group of numbers per monitor; the current desktop bright, the rest dimmed.
+            // Numbers of the monitor you're working on; the current desktop bright, the rest dimmed.
             let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
-            let out = NSMutableAttributedString()
-            for (n, d) in Spaces.displaysLeftToRight().enumerated() {
-                if n > 0 { out.append(NSAttributedString(string: "   ", attributes: [.font: font])) }
-                out.append(Spaces.numbers(d, font: font))
-            }
+            let out = Spaces.target().map { Spaces.numbers($0, font: font) } ?? NSMutableAttributedString()
             item.button?.attributedTitle = out.length == 0 ? NSAttributedString(string: "–") : out
             return
         }
